@@ -66,6 +66,10 @@ RATELIMIT_BREAKER_HITS = 3   # 连续N次风控命中（-352/-412）触发熔断
 BUVID_RETRY_INTERVAL = 60
 # 子评论每页条数（与B站前端一致，ps=10 比 20 更稳，实测可完整翻页）
 SUB_COMMENT_PAGE_SIZE = 10
+# 主评论每页条数：B站接口实测封顶30（同参数已验证可完整翻页）
+MAIN_COMMENT_PAGE_SIZE = 30
+# 评论接口风控冷却阶梯（秒）：连续命中依次 120/300/900/1800，成功请求后归零
+COMMENT_RISK_COOLDOWN = (120, 300, 900, 1800)
 
 
 # ============================================================
@@ -353,6 +357,13 @@ class BiliClient:
         self._rl_hit_count = 0            # 连续风控命中计数
         self._rl_cooldown_until = 0.0     # 熔断冷却截止时间戳（0=未在熔断）
 
+        # 评论接口风控冷却状态（v2.12）：
+        # 四个场景 + priority 并发调用时，命中一次风控就全局暂停评论请求，
+        # 避免 50s×3 重试和 priority 1~5s 循环叠加成请求风暴。
+        self._comment_risk_hits = 0        # 连续风控命中次数（成功请求后归零）
+        self._comment_block_until = 0.0    # 评论冷却截止时间戳（0=未冷却）
+        self._comment_last_risk_ts = 0.0   # 上次风控时间（并发同时失败去重用）
+
     # ----------------------------------------------------------
     # 内部：会话与签名
     # ----------------------------------------------------------
@@ -394,6 +405,71 @@ class BiliClient:
                         trust_env=not self._comment_direct,
                     )
         return self._sub_session
+
+    # ----------------------------------------------------------
+    # 评论风控冷却（v2.12）
+    # ----------------------------------------------------------
+
+    def _comment_blocked(self) -> bool:
+        """评论接口是否仍在风控冷却期"""
+        return time.time() < self._comment_block_until
+
+    def _comment_risk_wait(self) -> int:
+        """当前连续风控次数对应的冷却秒数（120/300/900/1800）"""
+        idx = min(max(self._comment_risk_hits - 1, 0), len(COMMENT_RISK_COOLDOWN) - 1)
+        return COMMENT_RISK_COOLDOWN[idx]
+
+    def _mark_comment_success(self) -> None:
+        """评论请求成功：冷却结束后归零连续风控次数（冷却期内的成功不提前解除冷却）"""
+        if not self._comment_blocked():
+            self._comment_risk_hits = 0
+            self._comment_last_risk_ts = 0.0
+
+    def _invalidate_mixin_key(self) -> None:
+        """作废WBI密钥缓存，下次评论请求重新获取（风控后刷新用）"""
+        self._mixin_key = None
+        self._mixin_key_ts = 0.0
+
+    async def reset_comment_session(self) -> None:
+        """
+        重建子评论会话，丢弃旧连接以强制新出口 IP。
+
+        代理出口按新连接轮换时，关闭会话后下一次请求会建立新连接，
+        相当于一次随机换 IP。
+        """
+        async with self._session_lock:
+            old = self._sub_session
+            self._sub_session = None
+        if old is not None:
+            try:
+                await old.close()
+            except Exception:
+                pass
+
+    async def _on_comment_risk(self, label: str, detail: str) -> None:
+        """
+        评论接口命中风控（-412/-352/-403）：累加冷却、刷新WBI、重建评论会话。
+
+        并发去重：10秒内多个场景同时失败只算同一次风控，避免冷却阶梯被并发请求推高。
+        """
+        now = time.time()
+        if now - self._comment_last_risk_ts < 10:
+            # 同一波风控：只延长冷却到当前档位，不重复累加/重建/打日志
+            self._comment_block_until = max(
+                self._comment_block_until, now + self._comment_risk_wait()
+            )
+            return
+
+        self._comment_last_risk_ts = now
+        self._comment_risk_hits += 1
+        wait = self._comment_risk_wait()
+        self._comment_block_until = now + wait
+        logger.warning(
+            f"评论接口风控 {label}: {detail}，连续第 {self._comment_risk_hits} 次，"
+            f"冷却 {wait}s 并重建会话"
+        )
+        self._invalidate_mixin_key()
+        await self.reset_comment_session()
 
     async def close(self):
         """关闭HTTP会话，释放连接资源"""
@@ -724,6 +800,10 @@ class BiliClient:
         避免 async_retry 的 50s×3 重试阻塞轮询循环（priority 每 1~5s 一轮，
         无锁并发会因重试堆积触发请求风暴）。
 
+        风控处理（v2.12）：-412/-352/-403 快速返回 banned=True，
+        并触发全局评论冷却（120/300/900/1800s）+ 重建评论会话，
+        不进入 async_retry 的 50s×3。主评论每页30条（ps=30）。
+
         Args:
             oid: 评论区线程ID（数字，来自dynamic_detail的comment_id_str）
             comment_type: 评论区类型整数（1=视频 11=图文 12=专栏 17=文字）
@@ -741,7 +821,21 @@ class BiliClient:
         调用过），本接口可见评论条数会被 B站 降级（9条 → 3条，关键楼消失）。
         与子评论翻页同一机理，必须走独立干净会话 _get_sub_session。
         """
-        params = {"oid": oid, "type": comment_type, "mode": mode}
+        if self._comment_blocked():
+            logger.debug(f"get_comments 风控冷却中，跳过 oid={oid}")
+            return {"replies": [], "cursor": {"is_end": True},
+                    "top_replies": [], "banned": True}
+
+        params = {
+            "oid": oid,
+            "type": comment_type,
+            "mode": mode,
+            # 网页端整页参数：主评论接口 ps 封顶30，
+            # plat/web_location 是网页端固定参数，一起带上确保 ps 生效
+            "ps": MAIN_COMMENT_PAGE_SIZE,
+            "plat": 1,
+            "web_location": 1315875,
+        }
         if pagination_str and pagination_str != "0":
             params["pagination_str"] = json.dumps({"offset": pagination_str})
 
@@ -751,6 +845,27 @@ class BiliClient:
             signed = wbi_sign_params(params, mixin)
             session = await self._get_sub_session()
             async with session.get(MAIN_COMMENT_URL, params=signed) as resp:
+                # HTTP 风控/确定性状态映射成业务码，交给下面统一处理
+                if resp.status in (412, 429):
+                    raise RuntimeError(
+                        f"API错误 url={MAIN_COMMENT_URL} code=-412 msg=HTTP {resp.status}"
+                    )
+                if resp.status == 403:
+                    raise RuntimeError(
+                        f"API错误 url={MAIN_COMMENT_URL} code=-403 msg=HTTP 403"
+                    )
+                if resp.status == 400:
+                    raise RuntimeError(
+                        f"API错误 url={MAIN_COMMENT_URL} code=-400 msg=HTTP 400"
+                    )
+                if resp.status == 404:
+                    raise RuntimeError(
+                        f"API错误 url={MAIN_COMMENT_URL} code=-404 msg=HTTP 404"
+                    )
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"API错误 url={MAIN_COMMENT_URL} code=HTTP{resp.status}"
+                    )
                 raw_data = await resp.json()
             if raw_data.get("code") != 0:
                 raise RuntimeError(
@@ -758,11 +873,26 @@ class BiliClient:
                 )
             data = raw_data.get("data", {})
         except RuntimeError as e:
+            msg = str(e)
             # 确定性错误码：重试无意义，快速失败返回空
-            if any(f"code={code}" in str(e) for code in (-400, -404, 12002)):
+            if any(f"code={code}" in msg for code in (-400, -404, 12002)):
                 logger.warning(f"get_comments 确定性失败(不重试) oid={oid}: {e}")
                 return {"replies": [], "cursor": {"is_end": True}, "top_replies": [], "disabled": True}
+            # 风控：不抛给 async_retry（50s×3），快速失败并进入全局冷却
+            if any(f"code={code}" in msg for code in (-412, -352, -403)):
+                await self._on_comment_risk("主评论", f"oid={oid} {e}")
+                return {"replies": [], "cursor": {"is_end": True},
+                        "top_replies": [], "banned": True}
             raise
+        except Exception as e:
+            # 风控后重建会话时，旧会话上的并发请求可能报连接错误：
+            # 冷却期内直接按 banned 跳过，避免 async_retry 再等 50s
+            if self._comment_blocked():
+                logger.debug(f"get_comments 冷却期间连接异常，跳过 oid={oid}: {e}")
+                return {"replies": [], "cursor": {"is_end": True},
+                        "top_replies": [], "banned": True}
+            raise
+        self._mark_comment_success()
         return {
             "replies": data.get("replies") or [],
             "cursor": data.get("cursor", {}),
@@ -786,6 +916,10 @@ class BiliClient:
         确定性错误处理：12002（评论功能已关闭）、12022（评论已被删除）、-400/-404 重试无意义，
         直接返回空结果（disabled=True），避免 50s×3 重试阻塞 sweep 循环。
 
+        风控处理（v2.12）：-412/-352/-403 快速返回 banned=True，
+        并触发全局评论冷却（120/300/900/1800s）+ 重建评论会话，
+        不进入 async_retry 的 50s×3。
+
         Args:
             oid: 评论区线程ID
             comment_type: 评论区类型整数
@@ -795,6 +929,10 @@ class BiliClient:
         Returns:
             {"replies": [子评论对象], "page": {"count": 总数, "num": 当前页, "size": 每页数}}
         """
+        if self._comment_blocked():
+            logger.debug(f"get_sub_comments 风控冷却中，跳过 root={root_rpid}")
+            return {"replies": [], "page": {"count": 0}, "banned": True}
+
         params = {
             "oid": oid,
             "type": comment_type,
@@ -802,33 +940,63 @@ class BiliClient:
             "pn": page_index,
             "ps": SUB_COMMENT_PAGE_SIZE,
         }
-        session = await self._get_sub_session()
         try:
+            session = await self._get_sub_session()
             async with session.get(SUB_COMMENT_URL, params=params) as resp:
+                # HTTP 风控/确定性状态映射成业务码，交给下面统一处理
+                if resp.status in (412, 429):
+                    raise RuntimeError(
+                        f"API错误 url={SUB_COMMENT_URL} code=-412 msg=HTTP {resp.status}"
+                    )
+                if resp.status == 403:
+                    raise RuntimeError(
+                        f"API错误 url={SUB_COMMENT_URL} code=-403 msg=HTTP 403"
+                    )
+                if resp.status == 400:
+                    raise RuntimeError(
+                        f"API错误 url={SUB_COMMENT_URL} code=-400 msg=HTTP 400"
+                    )
+                if resp.status == 404:
+                    raise RuntimeError(
+                        f"API错误 url={SUB_COMMENT_URL} code=-404 msg=HTTP 404"
+                    )
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"API错误 url={SUB_COMMENT_URL} code=HTTP{resp.status}"
+                    )
                 raw = await resp.json()
             if raw.get("code") != 0:
                 raise RuntimeError(
                     f"API错误 url={SUB_COMMENT_URL} code={raw.get('code')} msg={raw.get('message')}"
                 )
         except RuntimeError as e:
+            msg = str(e)
             # 确定性错误码：重试无意义，快速失败返回空
             # 12006=没有该评论，12022=评论已删除；这两类根评论已不存在，
             # 调用方应删除对应基线，避免每轮扫查反复请求
-            if any(f"code={code}" in str(e) for code in (-400, -404, 12002, 12006, 12022)):
+            if any(f"code={code}" in msg for code in (-400, -404, 12002, 12006, 12022)):
                 logger.warning(f"get_sub_comments 确定性失败(不重试) root={root_rpid}: {e}")
-                not_found = any(f"code={code}" in str(e) for code in (12006, 12022))
+                not_found = any(f"code={code}" in msg for code in (12006, 12022))
                 return {
                     "replies": [],
                     "page": {"count": 0},
                     "disabled": True,
                     "not_found": not_found,
                 }
-            # -412 风控：重试窗口期内大概率持续失败，50s×3 纯刷错误日志。
-            # 快速失败返回 banned 标志，调用方跳过本轮，下轮扫查再试
-            if "code=-412" in str(e):
-                logger.warning(f"get_sub_comments 风控跳过(不重试) root={root_rpid}: {e}")
+            # -412/-352/-403 风控：不抛给 async_retry（50s×3），
+            # 快速失败返回 banned 标志，调用方跳过本轮，全局冷却结束后再试
+            if any(f"code={code}" in msg for code in (-412, -352, -403)):
+                await self._on_comment_risk("子评论", f"root={root_rpid} {e}")
                 return {"replies": [], "page": {"count": 0}, "banned": True}
             raise
+        except Exception as e:
+            # 风控后重建会话时，旧会话上的并发请求可能报连接错误：
+            # 冷却期内直接按 banned 跳过，避免 async_retry 再等 50s
+            if self._comment_blocked():
+                logger.debug(f"get_sub_comments 冷却期间连接异常，跳过 root={root_rpid}: {e}")
+                return {"replies": [], "page": {"count": 0}, "banned": True}
+            raise
+        self._mark_comment_success()
         # 注意：响应结构是 {"code":0, "data":{replies/page}}，取内层 data
         data = raw.get("data") or {}
         return {

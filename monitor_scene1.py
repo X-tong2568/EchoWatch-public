@@ -331,6 +331,10 @@ class Scene1Monitor:
             if resp and resp.get("disabled"):
                 break
 
+            # 评论接口风控冷却：跳过本轮，等客户端冷却结束（不标记 disabled）
+            if resp and resp.get("banned"):
+                break
+
             replies = resp.get("replies", []) if resp else []
             top_replies = resp.get("top_replies", []) if resp else []
 
