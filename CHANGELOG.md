@@ -1,3 +1,24 @@
+## v2.13 (2026-12-02) — opus 动态正文与图片解析
+
+### 修复
+
+- **空间动态请求补 features**：获取空间动态时增加 `features=itemOpusStyle`。
+  不带该参数时，B站对 opus 新样式帖只返回旧结构骨架（`desc=null`），
+  正文不在响应里
+- **统一正文提取**：按 `desc.text → desc.rich_text_nodes → opus.summary.text →
+  opus.summary.rich_text_nodes → archive.title` 依次提取，空间动态与话题动态共用
+- **富内容兼容 opus**：表情节点从旧 `desc` 与 `opus.summary` 合并；
+  图片合并 `draw.items` 与 `opus.pics`（按 URL 去重）
+- **不使用详情接口兜底**：详情接口对 opus 帖同样拿不到正文，
+  因此未引入逐条详情请求
+
+### 影响
+
+- 场景二原帖卡片恢复 opus 正文、表情和图片；场景一/三/四邮件正文同步恢复
+- 不增加 API 请求；新增 10 条解析测试，全套 31 条通过
+
+AI-assisted: Claude Code (Anthropic)
+
 ## v2.12 (2026-12-01) — 主评论整页与评论风控冷却
 
 ### 新增

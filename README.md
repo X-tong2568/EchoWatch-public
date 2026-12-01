@@ -1,4 +1,4 @@
-# EchoWatch（留声）v2.12
+# EchoWatch（留声）v2.13
 
 B站 UP主 互动监测系统 —— 实时发现 UP主 在评论区中的互动行为，通过邮件推送通知。
 
@@ -181,7 +181,8 @@ echowatch/
 ├── retry_decorator.py          # 重试装饰器
 ├── config_github.example.py    # GitHub 归档配置模板
 ├── tests/
-│   └── test_archive.py         # 归档离线测试（DRY_RUN）
+│   ├── test_archive.py         # 归档离线测试（DRY_RUN）
+│   └── test_dynamic_parsing.py # 动态正文/富内容解析测试（opus 兼容）
 ├── requirements.txt            # 依赖清单
 ├── CHANGELOG.md                # 版本更新记录
 ├── bili-api-guide.md           # B站 API 速查表
@@ -203,6 +204,7 @@ MIT
 
 | 版本 | 日期 | 更新内容 |
 |------|------|---------|
+| v2.13 | 2026-12-02 | opus 动态正文与图片解析 |
 | v2.12 | 2026-12-01 | 主评论整页30条 + 评论风控冷却与会话重建 |
 | v2.11 | 2026-11-26 | 互动邮件显示评论发布时间（ctime） |
 | v2.10 | 2026-11-20 | 归档前补截缺失的原帖截图 |

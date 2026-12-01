@@ -24,6 +24,9 @@ MAIN_COMMENT_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
 SUB_COMMENT_URL = "https://api.bilibili.com/x/v2/reply/reply"
 SPACE_FEED_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
 TOPIC_FEED_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/topic"
+# 空间动态必须带 itemOpusStyle，否则 opus 新样式帖只返回旧结构骨架，
+# 正文（major.opus.summary）根本不在响应里（2026-12-01 实测）
+SPACE_FEED_FEATURES = "itemOpusStyle"
 USER_INFO_URL = "https://api.bilibili.com/x/web-interface/card"
 
 # WBI固定混淆表（B站前端硬编码，不会变）
@@ -164,10 +167,9 @@ def _parse_space_feed(data: dict) -> list[dict]:
         basic = item.get("basic", {})
         comment_oid = str(basic.get("comment_id_str", ""))
 
-        modules = item.get("modules", {})
-        mod_dyn = modules.get("module_dynamic", {})
-        desc = mod_dyn.get("desc")
-        content_text = desc.get("text", "") if isinstance(desc, dict) else ""
+        modules = item.get("modules") or {}
+        mod_dyn = modules.get("module_dynamic") or {}
+        content_text = _extract_dynamic_content(mod_dyn)
 
         # 视频类型优先用 aid（视频评论区），其他类型用 comment_id_str
         major = mod_dyn.get("major") or {}
@@ -223,27 +225,68 @@ def _extract_text_from_rich_nodes(rich_nodes: list) -> str:
     return "".join(parts)
 
 
+def _extract_dynamic_content(mod_dyn: dict) -> str:
+    """
+    从 module_dynamic 中提取动态正文纯文本，兼容新旧两种结构。
+
+    提取顺序：
+    1. 旧结构 desc.text
+    2. 旧结构 desc.rich_text_nodes（desc.text 可能为空）
+    3. 新结构 major.opus.summary.text（opus 帖，2026-12-01 实测）
+    4. 新结构 major.opus.summary.rich_text_nodes
+    5. major.archive.title（视频帖 desc 为空时兜底）
+
+    入参：动态条目的 modules.module_dynamic
+    出参：正文纯文本，都没有时返回 ""
+    """
+    if not isinstance(mod_dyn, dict):
+        return ""
+    desc = mod_dyn.get("desc") if isinstance(mod_dyn.get("desc"), dict) else {}
+    text = (desc.get("text") or "").strip()
+    if text:
+        return text
+    text = _extract_text_from_rich_nodes(desc.get("rich_text_nodes") or []).strip()
+    if text:
+        return text
+
+    major = mod_dyn.get("major") or {}
+    summary = (major.get("opus") or {}).get("summary") or {}
+    text = (summary.get("text") or "").strip()
+    if text:
+        return text
+    text = _extract_text_from_rich_nodes(summary.get("rich_text_nodes") or []).strip()
+    if text:
+        return text
+
+    return ((major.get("archive") or {}).get("title") or "").strip()
+
+
 def _extract_post_rich_content(dci: dict) -> str:
     """
     从话题动态卡片中提取富内容，序列化为与 render_comment_html 兼容的 JSON。
 
     提取内容：
-    - 表情：rich_text_nodes 中 type=EMOJI 的节点，收集 emoji.text → emoji.icon_url
-    - 图片：major.draw.items 的各张图片 src
+    - 表情：desc 或 opus.summary 的 rich_text_nodes 中 type=EMOJI 的节点，
+      收集 emoji.text → emoji.icon_url
+    - 图片：major.draw.items 的 src + major.opus.pics 的 url
     - 视频：major.archive 的标题/封面/ID
 
     Returns:
         JSON 字符串，结构为 {"emote": {...}, "pictures": [...], "jump_url": {}, "video": {...}}
         空内容返回 "{}"
     """
-    modules = dci.get("modules", {})
+    modules = dci.get("modules") or {}
     mod_dyn = modules.get("module_dynamic") or {}
     major = mod_dyn.get("major") or {}
-    desc = mod_dyn.get("desc") or {}
+    desc = mod_dyn.get("desc") if isinstance(mod_dyn.get("desc"), dict) else {}
+    opus = major.get("opus") or {}
+    opus_summary = opus.get("summary") or {}
 
-    # 提取表情（rich_text_nodes → emote 映射）
+    # 提取表情（rich_text_nodes → emote 映射），新旧结构都要收
     emotes = {}
-    rich_nodes = desc.get("rich_text_nodes") or []
+    rich_nodes = (desc.get("rich_text_nodes") or []) + (
+        opus_summary.get("rich_text_nodes") or []
+    )
     for node in rich_nodes:
         if node.get("type") == "RICH_TEXT_NODE_TYPE_EMOJI":
             emoji_data = node.get("emoji", {})
@@ -252,12 +295,19 @@ def _extract_post_rich_content(dci: dict) -> str:
             if text and icon_url:
                 emotes[text] = {"url": icon_url, "meta": {"size": 1}}
 
-    # 提取图片（major.draw.items）
+    # 提取图片（旧结构 major.draw.items + 新结构 major.opus.pics）
     pictures = []
+    seen_src = set()
     draw = major.get("draw") or {}
     for item in draw.get("items", []):
         src = item.get("src", "")
-        if src:
+        if src and src not in seen_src:
+            seen_src.add(src)
+            pictures.append({"img_src": src})
+    for pic in opus.get("pics") or []:
+        src = pic.get("url", "")
+        if src and src not in seen_src:
+            seen_src.add(src)
             pictures.append({"img_src": src})
 
     # 提取视频信息
@@ -592,10 +642,9 @@ class BiliClient:
             if tag.get("text") == "置顶":
                 pinned_id = item.get("id_str", "")
                 if pinned_id:
-                    # 提取模块信息用于日志
+                    # 提取模块信息用于日志（兼容 opus 新结构）
                     mod_dyn = modules.get("module_dynamic") or {}
-                    desc = mod_dyn.get("desc") or {}
-                    text_preview = (desc.get("text", "") or "")[:50]
+                    text_preview = _extract_dynamic_content(mod_dyn)[:50]
                     logger.info(f"发现置顶动态: {pinned_id} ({text_preview}...)")
                     return pinned_id
 
@@ -654,9 +703,13 @@ class BiliClient:
                 return cached
             return []
 
-        # 空间动态API需要 buvid3 + WBI签名（缺一不可）
+        # 空间动态API需要 buvid3 + WBI签名（缺一不可）；
+        # features 必带 itemOpusStyle，否则 opus 帖正文不会出现在响应里
         try:
-            data = await self._signed_get(SPACE_FEED_URL, {"host_mid": uid})
+            data = await self._signed_get(
+                SPACE_FEED_URL,
+                {"host_mid": uid, "features": SPACE_FEED_FEATURES},
+            )
             items = data.get("items", [])
             if items:
                 result = _parse_space_feed(data)
@@ -1079,11 +1132,8 @@ class BiliClient:
                 comment_oid = dyn_id
 
             # 提取帖子正文（纯文本，用于邮件上下文展示）
-            # 直接从 rich_text_nodes 提取，这是 B站前端渲染用的权威数据源
-            desc = mod_dyn.get("desc") if isinstance(mod_dyn.get("desc"), dict) else {}
-            post_content = _extract_text_from_rich_nodes(
-                desc.get("rich_text_nodes")
-            )
+            # 统一走 _extract_dynamic_content：兼容旧 desc 与 opus 新结构
+            post_content = _extract_dynamic_content(mod_dyn)
 
             # 提取帖子富内容（表情+图片+视频，用于邮件渲染）
             post_rich_content = _extract_post_rich_content(dci)
