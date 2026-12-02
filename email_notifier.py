@@ -743,11 +743,19 @@ def build_digest_email(interactions: list, up_name: str = "", post_contents: dic
             content, interaction.get("rich_content")
         )
 
+        # 卡片头部拆两行（2026-12-02）：加上评论时间后单行过长会折成三行，
+        # 第一行只放小号灰字「#序号 + 时间」，第二行徽章靠左、评论直达靠右。
+        # 徽章行用 nowrap + 左侧 span 允许收缩：徽章放不下时自己在左边换行，
+        # 评论直达始终钉在右侧，不会被挤到独占一行（360px 小屏也不掉行）
         items_html += f"""
         <div class="interaction">
-            <div class="label" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px">
-                <span>#{i+1} {html.escape(time_label)} {scene_badge} {like_badge} {reply_badge} {priority_badge_html}</span>
-                <a class="btn" href="{html.escape(comment_url)}" target="_blank" style="padding:3px 12px; font-size:11px; margin-right:0">评论直达</a>
+            <div class="label" style="display:flex; align-items:baseline; flex-wrap:wrap; gap:4px; margin-bottom:6px">
+                <strong style="color:{theme['primary']}; font-size:12px;">#{i+1}</strong>
+                <span style="font-size:11px; color:#aaa;">{html.escape(time_label)}</span>
+            </div>
+            <div class="label" style="display:flex; align-items:center; flex-wrap:nowrap; gap:6px">
+                <span style="flex:1 1 auto; min-width:0;">{scene_badge} {like_badge} {reply_badge} {priority_badge_html}</span>
+                <a class="btn" href="{html.escape(comment_url)}" target="_blank" style="padding:3px 12px; font-size:11px; margin-right:0; margin-left:auto; flex-shrink:0">评论直达</a>
             </div>
             {post_context_html}
             {context_html}
