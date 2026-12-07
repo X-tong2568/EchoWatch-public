@@ -18,6 +18,10 @@ monitor:
   scene2_enabled: true             # 场景二：话题互动监测
   scene3_enabled: true             # 场景三：切片UP主投稿下目标UP主回复监测
   scene4_enabled: true             # 场景四：其他UP主动态/投稿/专栏下目标UP主评论监测
+  # 兜底登录 Cookie 文件（可选）：空间动态匿名接口被 -412 风控时，
+  # 用该凭据直连拉取动态列表；文件为 JSON 数组 [{"name": "..", "value": ".."}]。
+  # 留空禁用（默认）。该文件同样在 .gitignore 中，不会进入仓库。
+  fallback_cookie_file: ""
 
 # --- 场景三：切片视频评论区监测 ---
 scene3:
@@ -42,6 +46,14 @@ intervals:
   random_delay_min: 1              # 请求间随机延迟最小值（秒）
   random_delay_max: 3              # 请求间随机延迟最大值（秒）
   discover_interval: 600           # 新作品发现间隔（10分钟）
+  # 热点加速：新帖/近期有互动的帖子走高频轮询，普通 L1 帖只扫首页增量
+  hot_poll_seconds: 30             # 热点帖轮询间隔（秒）
+  hot_window_hours: 24             # 热点窗口（发布或最近互动在该时长内）
+  hot_max_pages: 3                 # 热点帖每轮主评论翻页上限
+  l1_max_pages: 1                  # 普通 L1 帖每轮翻页上限（新评论都在首页）
+  poll_concurrency: 3              # 帖子级并发数（评论请求速率控制）
+  topic_follow_window: 10          # 话题跟随窗口：最新 N 条动态 + 锚点向更早 N 条动态高频
+  scene4_hot_poll_seconds: 120     # 场景四热点间隔（45 个其他 UP，控风控）
   scene2_batch_seconds: 180        # 场景二批量发送间隔（3分钟）
   pinned_check_interval: 3600      # 置顶动态自动检测间隔（秒），1小时
   # --- 场景四分级发现间隔（v2.1.1 流量优化，可选，缺省用默认值）---

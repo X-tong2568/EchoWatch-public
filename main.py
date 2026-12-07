@@ -83,6 +83,7 @@ async def main():
     client = BiliClient(
         breaker_cooldown_seconds=config.breaker.ratelimit_cooldown_seconds,
         comment_direct=config.comment.direct,
+        fallback_cookie_file=config.monitor.fallback_cookie_file,
     )
 
     # ----------------------------------------------------------

@@ -55,6 +55,10 @@ class MonitorConfig:
     scene2_enabled: bool = True
     scene3_enabled: bool = True
     scene4_enabled: bool = True
+    # 兜底登录 Cookie 文件（可选）：空间动态匿名接口被 -412 风控时，
+    # 用该登录凭据直连拉取动态列表（实测登录 Cookie + 机房直连不受匿名风控影响）。
+    # 文件格式为 JSON 数组 [{"name": "...", "value": "..."}]，留空禁用兜底。
+    fallback_cookie_file: str = ""
 
 
 @dataclass
@@ -79,6 +83,20 @@ class IntervalsConfig:
     scene4_discover_active_seconds: int = 1800   # 场景四"近期有动态"UP的发现间隔（秒），30分钟
     scene4_discover_idle_seconds: int = 64800    # 场景四"无动态"UP的发现间隔（秒），18小时
     scene4_poll_seconds: int = 1800              # 场景四 L1 评论区轮询间隔（秒），30分钟（原5分钟）
+    # 热点加速（2026-12-07）：新帖/近期有互动的帖子单独走高频轮询，
+    # 普通 L1 帖只扫首页增量；帖子级有限并发，避免全量并发触发 -412
+    hot_poll_seconds: int = 30                   # 热点帖轮询间隔（秒）
+    hot_window_hours: float = 24.0               # 热点窗口：发布或最近互动在该时长内
+    hot_max_pages: int = 3                       # 热点帖每轮翻页上限
+    l1_max_pages: int = 1                        # 普通 L1 帖每轮翻页上限（新评论都在首页）
+    poll_concurrency: int = 3                    # 帖子级并发数（评论请求速率控制）
+    # 话题跟随窗口（场景二）：只看最新 N 条动态（帖子）；检测到互动后，
+    # 从锚点动态向更早方向再取 N 条一起高频跟随（UP 回复按时间线向上推进）。
+    # 注意：这里的 N 是动态条数，不是评论条数；评论翻页由 hot_max_pages/l1_max_pages 控制
+    topic_follow_window: int = 10
+    # 场景四热点间隔单独控制：45 个其他 UP 同时高频会放大评论接口风控，
+    # 用较长间隔做慢速跟进（仍远快于原 L1 的 30 分钟）
+    scene4_hot_poll_seconds: int = 120
 
 
 @dataclass

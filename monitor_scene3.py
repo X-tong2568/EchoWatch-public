@@ -54,6 +54,7 @@ class Scene3Monitor:
         self.target_uid = config.scene3.target_uid  # 目标UP主UID
         self._polling_l1 = False
         self._polling_l2 = False
+        self._polling_hot = False
         self._disabled_until: dict = {}  # item_id → 跳过轮询截止时间（评论已关闭的帖子）
 
     # ==========================================================
@@ -133,19 +134,63 @@ class Scene3Monitor:
             # 只轮询本切片员的视频（多切片员时互不干扰）
             items = [it for it in level1_items if it.get("up_uid") == clip_up.uid]
 
-            logger.debug(f"[{clip_up.name}] 场景三轮询: Level1={len(items)}")
+            # 热点项由 poll_hot 高频处理；普通项本轮只扫首页增量
+            hot_ids = await self._hot_ids(items)
+            normal = [it for it in items if it["item_id"] not in hot_ids]
 
-            for item in items:
-                await asyncio.sleep(random.uniform(
-                    self.config.intervals.random_delay_min,
-                    self.config.intervals.random_delay_max,
-                ))
-                try:
-                    await self._poll_item(item, clip_up)
-                except Exception as e:
-                    logger.error(f"场景三轮询失败 item={item['item_id']}: {e}")
+            logger.debug(
+                f"[{clip_up.name}] 场景三轮询: Level1={len(items)}, "
+                f"热点={len(hot_ids)}, 普通={len(normal)}"
+            )
+
+            await self._poll_items(normal, clip_up, self.config.intervals.l1_max_pages)
         finally:
             self._polling_l1 = False
+
+    async def _hot_ids(self, items: list) -> set:
+        """热点判定：发布时间在 hot_window_hours 内，或最近窗口内发现过互动"""
+        if not items:
+            return set()
+        hours = self.config.intervals.hot_window_hours
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        hot = {it["item_id"] for it in items
+               if (it.get("first_seen_at") or "") >= cutoff}
+        recent = await self.db.get_recent_interaction_item_ids(
+            [it["item_id"] for it in items], cutoff)
+        return hot | recent
+
+    async def _poll_items(self, items: list, clip_up: ClipUpConfig, max_pages: int):
+        """有限并发扫描一批帖子（帖子之间并发，同一帖子内部顺序翻页）"""
+        if not items:
+            return
+        sem = asyncio.Semaphore(self.config.intervals.poll_concurrency)
+
+        async def scan(item):
+            async with sem:
+                try:
+                    await self._poll_item(item, clip_up, max_pages=max_pages)
+                except Exception as e:
+                    logger.error(f"场景三轮询失败 item={item['item_id']}: {e}")
+
+        await asyncio.gather(*[scan(it) for it in items])
+
+    async def poll_hot(self, clip_up: ClipUpConfig):
+        """热点轮询：只扫热点帖（新投稿/近期有互动）"""
+        if self._polling_hot:
+            logger.debug(f"[{clip_up.name}] 场景三热点轮询跳过（上一轮未完成）")
+            return
+        self._polling_hot = True
+        try:
+            level1_items = await self.db.get_items_by_level(1, source="scene3")
+            items = [it for it in level1_items if it.get("up_uid") == clip_up.uid]
+            hot_ids = await self._hot_ids(items)
+            hot_items = [it for it in items if it["item_id"] in hot_ids]
+            if hot_items:
+                await self._poll_items(
+                    hot_items, clip_up, self.config.intervals.hot_max_pages)
+        finally:
+            self._polling_hot = False
 
     async def poll_level2(self, clip_up: ClipUpConfig):
         """低频轮询 Level 2 切片视频（24~120h 的旧切片）"""
@@ -221,13 +266,14 @@ class Scene3Monitor:
     # 轮询单个视频的评论区
     # ==========================================================
 
-    async def _poll_item(self, item: dict, clip_up: ClipUpConfig):
+    async def _poll_item(self, item: dict, clip_up: ClipUpConfig, max_pages: int = None):
         """
         轮询单个切片视频的评论区（匹配 mid == target_uid）。
 
         Args:
             item: 数据库中的 monitored_items 行
             clip_up: 切片员配置
+            max_pages: 主评论翻页上限（None=默认 MAX_COMMENT_PAGES）
         """
         item_id = item["item_id"]
         comment_oid = item.get("comment_oid", "")
@@ -255,8 +301,9 @@ class Scene3Monitor:
             return
 
         # 拉取评论（游标翻页，按时间排序）
+        page_limit = max_pages or MAX_COMMENT_PAGES
         pagination_str = ""  # 首次不传游标
-        for page in range(MAX_COMMENT_PAGES):
+        for page in range(page_limit):
             try:
                 resp = await self.client.get_comments(
                     oid=oid,

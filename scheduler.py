@@ -3,6 +3,7 @@
 
 import asyncio
 import random
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -65,39 +66,43 @@ class Scheduler:
         if self.config.monitor.scene1_enabled:
             tasks.append(asyncio.create_task(self._scene1_discover_loop()))
             tasks.append(asyncio.create_task(self._scene1_poll_loop()))
+            tasks.append(asyncio.create_task(self._scene1_hot_poll_loop()))
             tasks.append(asyncio.create_task(self._scene1_level2_poll_loop()))
             tasks.append(asyncio.create_task(self._scene1_priority_loop()))
             tasks.append(asyncio.create_task(self._scene1_relevel_loop()))
             tasks.append(asyncio.create_task(self._pinned_dynamic_check_loop()))
             tasks.append(asyncio.create_task(self._sub_comment_sweep_loop()))
             tasks.append(asyncio.create_task(self._priority_sub_batch_loop()))
-            logger.info("场景一调度已启动 (发现+L1轮询+L2轮询+priority+重新分级+置顶检测+子评论基线扫查+子评论批量通知)")
+            logger.info("场景一调度已启动 (发现+L1轮询+热点轮询+L2轮询+priority+重新分级+置顶检测+子评论基线扫查+子评论批量通知)")
 
         if self.config.monitor.scene2_enabled:
             tasks.append(asyncio.create_task(self._scene2_discover_loop()))
             tasks.append(asyncio.create_task(self._scene2_poll_loop()))
+            tasks.append(asyncio.create_task(self._scene2_hot_poll_loop()))
             tasks.append(asyncio.create_task(self._scene2_level2_poll_loop()))
             tasks.append(asyncio.create_task(self._scene2_relevel_loop()))
             tasks.append(asyncio.create_task(self._scene2_batch_notify_loop()))
-            logger.info("场景二调度已启动 (发现+L1轮询+L2轮询+重新分级+批量通知)")
+            logger.info("场景二调度已启动 (发现+L1轮询+热点轮询+L2轮询+重新分级+批量通知)")
 
         if self.config.monitor.scene3_enabled and self.config.scene3.clip_up_list:
             tasks.append(asyncio.create_task(self._scene3_discover_loop()))
             tasks.append(asyncio.create_task(self._scene3_poll_loop()))
+            tasks.append(asyncio.create_task(self._scene3_hot_poll_loop()))
             tasks.append(asyncio.create_task(self._scene3_level2_poll_loop()))
             tasks.append(asyncio.create_task(self._scene3_relevel_loop()))
             tasks.append(asyncio.create_task(self._scene3_sweep_loop()))
             tasks.append(asyncio.create_task(self._scene3_batch_notify_loop()))
-            logger.info("场景三调度已启动 (发现+L1轮询+L2轮询+重新分级+子评论基线扫查+批量通知)")
+            logger.info("场景三调度已启动 (发现+L1轮询+热点轮询+L2轮询+重新分级+子评论基线扫查+批量通知)")
 
         if self.config.monitor.scene4_enabled and self.config.scene4.other_up_list:
             tasks.append(asyncio.create_task(self._scene4_discover_loop()))
             tasks.append(asyncio.create_task(self._scene4_poll_loop()))
+            tasks.append(asyncio.create_task(self._scene4_hot_poll_loop()))
             tasks.append(asyncio.create_task(self._scene4_level2_poll_loop()))
             tasks.append(asyncio.create_task(self._scene4_relevel_loop()))
             tasks.append(asyncio.create_task(self._scene4_sweep_loop()))
             tasks.append(asyncio.create_task(self._scene4_batch_notify_loop()))
-            logger.info("场景四调度已启动 (发现+L1轮询+L2轮询+重新分级+子评论基线扫查+批量通知)")
+            logger.info("场景四调度已启动 (发现+L1轮询+热点轮询+L2轮询+重新分级+子评论基线扫查+批量通知)")
 
         tasks.append(asyncio.create_task(self._level_transition_loop()))
         tasks.append(asyncio.create_task(self._daily_digest_loop()))
@@ -155,15 +160,36 @@ class Scheduler:
             await asyncio.sleep(interval)
 
     async def _scene1_poll_loop(self):
-        """场景一轮询循环：轮询 Level 1 + priority 项（不含priority高频已覆盖的）"""
+        """场景一轮询循环：轮询 Level 1 普通项（热点项由热点循环高频覆盖）
+
+        固定节拍：从上一轮开始时间计算间隔，避免轮询耗时叠加到周期上
+        """
         interval = self.config.intervals.level1_poll_seconds
-        logger.info(f"场景一轮询循环: 每 {interval}s 执行")
+        logger.info(f"场景一轮询循环: 每 {interval}s 执行（固定节拍）")
+        next_run = time.monotonic()
         while self.running:
             try:
                 for up in self.config.up_list:
                     await self.scene1.poll_all(up)
             except Exception as e:
                 logger.error(f"场景一轮询异常: {e}")
+            next_run += interval
+            delay = next_run - time.monotonic()
+            if delay < 0:
+                next_run = time.monotonic()
+                delay = 0
+            await asyncio.sleep(delay)
+
+    async def _scene1_hot_poll_loop(self):
+        """场景一热点轮询：新帖/近期互动帖高频扫描，用于评论互动快速发现"""
+        interval = self.config.intervals.hot_poll_seconds
+        logger.info(f"场景一热点轮询: 每 {interval}s 执行")
+        while self.running:
+            try:
+                for up in self.config.up_list:
+                    await self.scene1.poll_hot(up)
+            except Exception as e:
+                logger.error(f"场景一热点轮询异常: {e}")
             await asyncio.sleep(interval)
 
     async def _scene1_level2_poll_loop(self):
@@ -278,9 +304,10 @@ class Scheduler:
             await asyncio.sleep(interval)
 
     async def _scene2_poll_loop(self):
-        """场景二 L1 轮询循环：轮询 Level 1 + 预测窗口项（高频）"""
+        """场景二 L1 轮询循环：轮询普通帖（热点/预测窗口项由热点循环高频覆盖）"""
         interval = self.config.intervals.level1_poll_seconds
-        logger.info(f"场景二 L1 轮询: 每 {interval}s 执行")
+        logger.info(f"场景二 L1 轮询: 每 {interval}s 执行（固定节拍）")
+        next_run = time.monotonic()
         while self.running:
             try:
                 for up in self.config.up_list:
@@ -288,6 +315,24 @@ class Scheduler:
                         await self.scene2.poll_all(up)
             except Exception as e:
                 logger.error(f"场景二L1轮询异常: {e}")
+            next_run += interval
+            delay = next_run - time.monotonic()
+            if delay < 0:
+                next_run = time.monotonic()
+                delay = 0
+            await asyncio.sleep(delay)
+
+    async def _scene2_hot_poll_loop(self):
+        """场景二热点轮询：新帖/预测窗口/近期互动帖高频扫描"""
+        interval = self.config.intervals.hot_poll_seconds
+        logger.info(f"场景二热点轮询: 每 {interval}s 执行")
+        while self.running:
+            try:
+                for up in self.config.up_list:
+                    if up.topics:
+                        await self.scene2.poll_hot(up)
+            except Exception as e:
+                logger.error(f"场景二热点轮询异常: {e}")
             await asyncio.sleep(interval)
 
     async def _scene2_level2_poll_loop(self):
@@ -452,15 +497,33 @@ class Scheduler:
             await asyncio.sleep(interval)
 
     async def _scene3_poll_loop(self):
-        """场景三 L1 轮询循环：轮询 Level 1 切片视频（24h内，高频）"""
+        """场景三 L1 轮询循环：轮询普通切片视频（热点项由热点循环高频覆盖）"""
         interval = self.config.intervals.level1_poll_seconds
-        logger.info(f"场景三 L1 轮询: 每 {interval}s 执行")
+        logger.info(f"场景三 L1 轮询: 每 {interval}s 执行（固定节拍）")
+        next_run = time.monotonic()
         while self.running:
             try:
                 for clip_up in self.config.scene3.clip_up_list:
                     await self.scene3.poll_all(clip_up)
             except Exception as e:
                 logger.error(f"场景三L1轮询异常: {e}")
+            next_run += interval
+            delay = next_run - time.monotonic()
+            if delay < 0:
+                next_run = time.monotonic()
+                delay = 0
+            await asyncio.sleep(delay)
+
+    async def _scene3_hot_poll_loop(self):
+        """场景三热点轮询：新切片/近期互动切片高频扫描"""
+        interval = self.config.intervals.hot_poll_seconds
+        logger.info(f"场景三热点轮询: 每 {interval}s 执行")
+        while self.running:
+            try:
+                for clip_up in self.config.scene3.clip_up_list:
+                    await self.scene3.poll_hot(clip_up)
+            except Exception as e:
+                logger.error(f"场景三热点轮询异常: {e}")
             await asyncio.sleep(interval)
 
     async def _scene3_level2_poll_loop(self):
@@ -559,7 +622,7 @@ class Scheduler:
             await asyncio.sleep(60)
 
     async def _scene4_poll_loop(self):
-        """场景四 L1 轮询循环：轮询 Level 1 帖子（24h内）——v2.1.1 起每30分钟一次（原5分钟，流量优化）"""
+        """场景四 L1 轮询循环：轮询普通帖（热点项由热点循环高频覆盖）"""
         interval = self.config.intervals.scene4_poll_seconds
         logger.info(f"场景四 L1 轮询: 每 {interval}s 执行")
         while self.running:
@@ -568,6 +631,18 @@ class Scheduler:
                     await self.scene4.poll_all(other_up)
             except Exception as e:
                 logger.error(f"场景四L1轮询异常: {e}")
+            await asyncio.sleep(interval)
+
+    async def _scene4_hot_poll_loop(self):
+        """场景四热点轮询：新帖/近期互动帖扫描（45 个其他 UP，单独用较长间隔控风控）"""
+        interval = self.config.intervals.scene4_hot_poll_seconds
+        logger.info(f"场景四热点轮询: 每 {interval}s 执行")
+        while self.running:
+            try:
+                for other_up in self.config.scene4.other_up_list:
+                    await self.scene4.poll_hot(other_up)
+            except Exception as e:
+                logger.error(f"场景四热点轮询异常: {e}")
             await asyncio.sleep(interval)
 
     async def _scene4_level2_poll_loop(self):

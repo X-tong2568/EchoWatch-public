@@ -767,7 +767,7 @@ class EchoArchive:
                 "pointer": False,
                 "md": rendered["md"],
                 "csv": rendered["csv"],
-                "time": item.get("discovered_at", ""),
+                "time": _entry_time(item),
             })
             if route == "pinned_echo":
                 thread_by_day[day].append({
@@ -775,7 +775,7 @@ class EchoArchive:
                     "rpid": rpid,
                     "pinned_rpid": pinned_rpid,
                     "line": self._render_echo(item, route, cursor),
-                    "time": item.get("discovered_at", ""),
+                    "time": _entry_time(item),
                 })
             new_ids.add(rpid)
 
@@ -977,7 +977,7 @@ class EchoArchive:
             tags.append("`优先`")
 
         lines = [f"<!-- ew:rpid:{rpid} -->"]
-        lines.append(f"### {esc_md(item.get('discovered_at', ''))} · {' '.join(tags)}")
+        lines.append(f"### {esc_md(_entry_time(item))} · {' '.join(tags)}")
         lines.append("")
 
         parent_author = item.get("parent_author") or ""
@@ -1013,7 +1013,8 @@ class EchoArchive:
         md = "\n".join(lines)
 
         row = {
-            "discovered_at": item.get("discovered_at", ""),
+            # 列名保持 discovered_at 兼容历史 CSV；值统一用评论 ctime
+            "discovered_at": _entry_time(item),
             "scene": scene,
             "scene_label": scene_label,
             "rpid": rpid,
@@ -1103,7 +1104,7 @@ class EchoArchive:
         if len(content) > 80:
             content = content[:80] + "…"
         url = build_url(item_id, item_type, item.get("comment_oid", ""), rpid)
-        when = str(item.get("discovered_at") or "")[5:16]
+        when = _entry_time(item)[5:16]
         tag = ""
         if item.get("up_liked"):
             tag = " `UP觉得很赞`"
@@ -1147,9 +1148,28 @@ class EchoArchive:
 # 文件渲染 / 合并工具
 # ============================================================
 
-def _entry_day(item: dict) -> str:
-    """从 discovered_at 取日期；异常时用今天"""
+def _entry_time(item: dict) -> str:
+    """
+    归档时间优先用评论 ctime（评论发布时间），无 ctime 时回退 discovered_at。
+
+    归档目录、顶部索引表、正文块标题、CSV 时间列统一使用该时间，
+    避免补录/延迟发现时显示成「归档时间」（2026-12-07 修正）。
+    """
+    try:
+        ct_int = int(item.get("ctime") or 0)
+    except (ValueError, TypeError):
+        ct_int = 0
+    if ct_int > 0:
+        return datetime.fromtimestamp(ct_int).strftime("%Y-%m-%d %H:%M:%S")
     raw = str(item.get("discovered_at") or "")
+    if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+        return raw
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _entry_day(item: dict) -> str:
+    """从评论 ctime（优先）取日期；异常时用今天"""
+    raw = _entry_time(item)
     if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
         return raw[:10]
     return datetime.now().strftime("%Y-%m-%d")

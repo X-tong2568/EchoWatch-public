@@ -50,6 +50,7 @@ class Scene2Monitor:
         self.screenshotter = screenshotter  # 可选，入库时截图用
         self._polling_l1 = False
         self._polling_l2 = False
+        self._polling_hot = False
         self._disabled_until: dict = {}  # item_id → 跳过轮询截止时间（评论已关闭的帖子）
 
     # ==========================================================
@@ -156,46 +157,106 @@ class Scene2Monitor:
         finally:
             self._polling_l1 = False
 
-    async def _poll_all_impl(self, up: UpConfig):
+    async def _collect_items(self, up: UpConfig):
+        """
+        收集待轮询帖子并划分热点/普通。
+
+        热点采用「话题时间线跟随窗口」（2026-12-07）：
+        - 每个话题按发布时间倒序，最新 N 条（topic_follow_window）高频扫描；
+        - 检测到 UP 互动后（last_interacted 锚点），从锚点向更早方向
+          再取 N 条一起高频——UP 通常按最新→更旧的顺序浏览和回复帖子；
+        - 其余 24h 内的帖子走普通 L1 慢速巡航（只扫首页增量），
+          旧帖跳回互动由 L2 轮询 + 子评论基线扫查兜底。
+
+        Returns:
+            (normal, hot)
+        """
         level1_items = await self.db.get_items_by_level(1, source="scene2")
-        level1_ids = {it["item_id"] for it in level1_items}
+        window = self.config.intervals.topic_follow_window
+        hot_map = {}
 
-        # 预测窗口：每个话题的最新 N 条帖子
-        prediction_items = []
         for topic_id in up.topics:
-            hot = await self.db.get_hot_items(up.uid, topic_id, limit=PREDICTION_WINDOW_SIZE)
-            for it in hot:
-                if it["item_id"] not in level1_ids:
-                    prediction_items.append(it)
-                    level1_ids.add(it["item_id"])
+            timeline = await self.db.get_hot_items(
+                up.uid, topic_id, limit=max(window * 6, 60))
+            # 最新 N 条
+            for it in timeline[:window]:
+                hot_map[it["item_id"]] = it
+            # 锚点及更早 N 条（跟随 UP 的回复时间线向上推进）
+            anchor = await self.db.get_last_interacted(topic_id)
+            if anchor:
+                for i, it in enumerate(timeline):
+                    if it["item_id"] == anchor:
+                        for x in timeline[i:i + window]:
+                            hot_map[x["item_id"]] = x
+                        break
 
-        items = level1_items + prediction_items
+        hot_items = list(hot_map.values())
+        normal = [it for it in level1_items if it["item_id"] not in hot_map]
+        return normal, hot_items
+
+    async def _hot_ids(self, items: list) -> set:
+        """热点判定：发布时间在 hot_window_hours 内，或最近窗口内发现过互动"""
+        if not items:
+            return set()
+        hours = self.config.intervals.hot_window_hours
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        hot = {it["item_id"] for it in items
+               if (it.get("first_seen_at") or "") >= cutoff}
+        recent = await self.db.get_recent_interaction_item_ids(
+            [it["item_id"] for it in items], cutoff)
+        return hot | recent
+
+    async def _poll_items(self, items: list, up: UpConfig, max_pages: int):
+        """有限并发扫描一批帖子（帖子之间并发，同一帖子内部顺序翻页）"""
+        if not items:
+            return
+        sem = asyncio.Semaphore(self.config.intervals.poll_concurrency)
+
+        async def scan(item):
+            async with sem:
+                try:
+                    await self._poll_item(item, up, max_pages=max_pages)
+                except Exception as e:
+                    logger.error(f"场景二轮询失败 item={item['item_id']}: {e}")
+
+        await asyncio.gather(*[scan(it) for it in items])
+
+    async def poll_hot(self, up: UpConfig):
+        """热点轮询：只扫热点帖（新帖/预测窗口/近期有互动）"""
+        if self._polling_hot:
+            logger.debug(f"[{up.name}] 场景二热点轮询跳过（上一轮未完成）")
+            return
+        self._polling_hot = True
+        try:
+            _, hot_items = await self._collect_items(up)
+            if hot_items:
+                await self._poll_items(
+                    hot_items, up, self.config.intervals.hot_max_pages)
+        finally:
+            self._polling_hot = False
+
+    async def _poll_all_impl(self, up: UpConfig):
+        normal, hot_items = await self._collect_items(up)
 
         logger.debug(
-            f"[{up.name}] 场景二轮询: Level1={len(level1_items)}, "
-            f"预测窗口={len(prediction_items)}, 合计={len(items)}"
+            f"[{up.name}] 场景二轮询: 热点={len(hot_items)}, 普通={len(normal)}"
         )
 
-        for item in items:
-            await asyncio.sleep(random.uniform(
-                self.config.intervals.random_delay_min,
-                self.config.intervals.random_delay_max,
-            ))
-
-            try:
-                await self._poll_item(item, up)
-            except Exception as e:
-                logger.error(f"场景二轮询失败 item={item['item_id']}: {e}")
+        await self._poll_items(normal, up, self.config.intervals.l1_max_pages)
 
         # 检查预测窗口是否需要清空（长时间无互动）
         await self._check_prediction_clear(up)
 
-    async def _poll_item(self, item: dict, up: UpConfig):
+    async def _poll_item(self, item: dict, up: UpConfig, max_pages: int = None):
         """
         轮询单个帖子的评论区（仅匹配 mid == up_uid）。
         逻辑与场景一类似，但：
         - 不检查 up_action.like
         - 检测到互动后更新预测窗口
+
+        Args:
+            max_pages: 主评论翻页上限（None=默认 MAX_COMMENT_PAGES）
         """
         item_id = item["item_id"]
         comment_oid = item.get("comment_oid", "")
@@ -225,8 +286,9 @@ class Scene2Monitor:
             return
 
         # 拉取评论（游标翻页，按时间排序）
+        page_limit = max_pages or MAX_COMMENT_PAGES
         pagination_str = ""  # 首次不传游标
-        for page in range(MAX_COMMENT_PAGES):
+        for page in range(page_limit):
             try:
                 resp = await self.client.get_comments(
                     oid=oid,

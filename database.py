@@ -595,6 +595,28 @@ class Database:
         )
         await self._conn.commit()
 
+    async def get_recent_interaction_item_ids(self, item_ids: list,
+                                              since: str) -> set:
+        """
+        批量查哪些监测项在指定时间之后发现过新互动（热点判定用）。
+
+        Args:
+            item_ids: 待检查的 item_id 列表
+            since: 时间下界（字符串，"YYYY-MM-DD HH:MM:SS"）
+
+        Returns:
+            命中 item_id 的集合
+        """
+        if not item_ids:
+            return set()
+        placeholders = ",".join("?" * len(item_ids))
+        rows = await self._conn.execute_fetchall(
+            f"SELECT DISTINCT item_id FROM interactions "
+            f"WHERE item_id IN ({placeholders}) AND discovered_at >= ?",
+            (*item_ids, since),
+        )
+        return {r[0] for r in rows}
+
     async def get_item_post_content(self, item_id: str) -> str:
         """根据 item_id 查帖子正文（场景二邮件上下文用），不存在则返回空串"""
         row = await self._conn.execute_fetchall(

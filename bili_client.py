@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import time
 import urllib.parse
 from typing import Optional
@@ -24,6 +25,9 @@ MAIN_COMMENT_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
 SUB_COMMENT_URL = "https://api.bilibili.com/x/v2/reply/reply"
 SPACE_FEED_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
 TOPIC_FEED_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/topic"
+# 关注流接口（需登录 Cookie）：带 host_mid 可按 UID 过滤动态，
+# 登录态下比匿名 space feed 稳定（2026-12-07 实测连续 10/10 成功）
+FEED_ALL_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all"
 # 空间动态必须带 itemOpusStyle，否则 opus 新样式帖只返回旧结构骨架，
 # 正文（major.opus.summary）根本不在响应里（2026-12-01 实测）
 SPACE_FEED_FEATURES = "itemOpusStyle"
@@ -382,7 +386,8 @@ class BiliClient:
     - 自动获取buvid3（匿名设备指纹），仅用于空间动态API
     """
 
-    def __init__(self, breaker_cooldown_seconds: int = 1800, comment_direct: bool = False):
+    def __init__(self, breaker_cooldown_seconds: int = 1800, comment_direct: bool = False,
+                 fallback_cookie_file: str = ""):
         """
         初始化客户端，HTTP会话延迟创建。
 
@@ -390,8 +395,13 @@ class BiliClient:
         comment_direct: True=评论/子评论扫描直连（不读代理环境变量）——
             评论接口对IP不敏感（space feed被-412时评论照常应答），直连可让主功能
             不受机场/代理故障连累（2026-08-28 新增，观察期验证）
+        fallback_cookie_file: 兜底登录 Cookie 文件（可选）。空间动态匿名接口被 -412 时，
+            用外部维护的登录 Cookie 直连拉取动态列表；留空禁用（开源默认）
         """
         self._comment_direct = comment_direct
+        self._fallback_cookie_file = fallback_cookie_file
+        self._fallback_cookie_cache = ""   # 已解析的 Cookie 头（只存内存，不落日志）
+        self._fallback_cookie_mtime = 0.0
         logger.info(f"评论接口通道: {'直连(不代理)' if comment_direct else '代理'}")
         self._session: Optional[aiohttp.ClientSession] = None
         self._sub_session: Optional[aiohttp.ClientSession] = None  # 子评论翻页专用会话（独立CookieJar）
@@ -696,8 +706,13 @@ class BiliClient:
         await self._ensure_buvid()
 
         # 风控熔断：冷却期内不发起任何请求，直接缓存兜底（无缓存返回空列表），
-        # 防止 -412 期间"边被封边疯狂降级"的反向恶化与资源空耗
+        # 防止 -412 期间"边被封边疯狂降级"的反向恶化与资源空耗。
+        # 登录 Cookie 兜底走独立直连通道，不受匿名接口熔断限制——否则熔断
+        # 期间兜底永远用不上，图文/转发动态会整晚漏检（2026-12-07 事故）
         if self._is_breaker_open():
+            result = await self._get_dynamics_with_login_cookie(uid)
+            if result is not None:
+                return result
             cached = self._get_dyn_cache(uid)
             if cached is not None:
                 return cached
@@ -716,16 +731,32 @@ class BiliClient:
                 self._update_dyn_cache(uid, result)
                 logger.info(f"获取 {uid} 空间动态: {len(items)} 条")
                 return result
+            # 匿名接口有时返回 code=0 但 items 为空（风控降级而非真的没动态，
+            # 2026-12-07 实测），同样走登录 Cookie 兜底，否则会静默漏检
+            result = await self._get_dynamics_with_login_cookie(uid)
+            if result is not None:
+                return result
         except RuntimeError as e:
             if self._is_risk_control_error(e):
                 # 风控命中计入熔断计数（空间动态+降级搜索各计1次）
                 self._record_ratelimit_hit()
             logger.info(f"空间动态API失败，降级视频搜索 uid={uid}: {e}")
+            # 先试登录 Cookie 兜底：能拿到完整动态列表（含图文/转发），
+            # 优于只覆盖视频的 arc/search 降级
+            result = await self._get_dynamics_with_login_cookie(uid)
+            if result is not None:
+                return result
 
         # 降级：WBI签名视频搜索（仅覆盖视频作品）
         try:
             result = await self._get_user_videos_wbi(uid)
-            self._update_dyn_cache(uid, result)
+            if result:
+                self._update_dyn_cache(uid, result)
+                return result
+            # 视频搜索为空时同样尝试登录 Cookie 兜底（图文/转发动态不在视频列表里）
+            fallback = await self._get_dynamics_with_login_cookie(uid)
+            if fallback is not None:
+                return fallback
             return result
         except RuntimeError as e:
             # 风控错误：放弃本轮（不重试），有未过期缓存则兜底返回
@@ -806,6 +837,103 @@ class BiliClient:
             return None
         logger.warning(f"风控兜底：使用 {uid} 的动态列表缓存 ({len(result)} 条)")
         return result
+
+    # ----------------------------------------------------------
+    # 登录 Cookie 兜底（空间动态匿名接口被风控时启用）
+    # ----------------------------------------------------------
+
+    def _load_fallback_cookie(self) -> str:
+        """
+        读取兜底登录 Cookie 文件并拼成 Cookie 请求头。
+
+        文件格式：JSON 数组 [{"name": "SESSDATA", "value": "..."}, ...]
+        按文件修改时间缓存，配置为空/文件不存在/解析失败时返回空串（禁用兜底）。
+        安全：Cookie 内容只保存在内存，不写日志。
+        """
+        if not self._fallback_cookie_file:
+            return ""
+        try:
+            mtime = os.path.getmtime(self._fallback_cookie_file)
+        except OSError:
+            return ""
+        if mtime == self._fallback_cookie_mtime and self._fallback_cookie_cache:
+            return self._fallback_cookie_cache
+        try:
+            with open(self._fallback_cookie_file, "r", encoding="utf-8") as f:
+                cookies = json.load(f)
+            cookie_str = "; ".join(
+                f"{c.get('name')}={c.get('value')}"
+                for c in (cookies or [])
+                if c.get("name") and c.get("value")
+            )
+        except Exception as e:
+            logger.warning(f"兜底 Cookie 文件读取失败（兜底禁用）: {type(e).__name__}")
+            return ""
+        self._fallback_cookie_cache = cookie_str
+        self._fallback_cookie_mtime = mtime
+        if cookie_str:
+            logger.info("兜底登录 Cookie 已加载（空间动态风控时启用）")
+        return cookie_str
+
+    async def _get_dynamics_with_login_cookie(self, uid: str) -> Optional[list[dict]]:
+        """
+        用兜底登录 Cookie 直连拉取动态列表（仅在匿名通道被风控时调用）。
+
+        请求顺序（2026-12-07 实测）：
+        1. 关注流接口 feed/all?host_mid=<uid>：登录态网页端接口，单次约 0.3s，
+           连续 10/10 成功，返回结构与空间动态接口一致；
+        2. 回退 space feed 直连：同样带登录 Cookie，实测可拿到完整列表。
+        两条通道都强制直连（trust_env=False），不读 HTTP(S)_PROXY——
+        该兜底依赖机房直连 + 登录态，与代理机场出口的匿名风控隔离。
+
+        Returns:
+            动态列表；未配置 Cookie 或请求失败返回 None（调用方继续走降级链路）
+        """
+        cookie_str = self._load_fallback_cookie()
+        if not cookie_str:
+            return None
+        headers = {
+            **HEADERS,
+            "Cookie": cookie_str,
+            "Referer": f"https://space.bilibili.com/{uid}/dynamic",
+        }
+        try:
+            async with aiohttp.ClientSession(
+                headers=headers,
+                trust_env=False,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as session:
+                for url in (FEED_ALL_URL, SPACE_FEED_URL):
+                    try:
+                        async with session.get(
+                            url,
+                            params={"host_mid": uid,
+                                    "features": SPACE_FEED_FEATURES},
+                        ) as resp:
+                            data = await resp.json(content_type=None)
+                    except Exception as e:
+                        logger.warning(
+                            f"兜底登录Cookie请求失败 uid={uid}: {type(e).__name__}"
+                        )
+                        continue
+                    if data.get("code") != 0:
+                        logger.warning(
+                            f"兜底登录Cookie接口返回异常 uid={uid}: "
+                            f"code={data.get('code')}"
+                        )
+                        continue
+                    api_data = data.get("data") or {}
+                    if not api_data.get("items"):
+                        continue
+                    result = _parse_space_feed(api_data)
+                    self._update_dyn_cache(uid, result)
+                    logger.info(
+                        f"兜底登录Cookie获取 {uid} 动态: {len(result)} 条"
+                    )
+                    return result
+        except Exception as e:
+            logger.warning(f"兜底登录Cookie会话异常 uid={uid}: {type(e).__name__}")
+        return None
 
     def match_dynamic_id_from_cache(self, uid: str, av_item_id: str) -> Optional[str]:
         """

@@ -3,7 +3,7 @@
 
 import asyncio
 import random
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from bili_client import BiliClient, SUB_COMMENT_PAGE_SIZE, parse_comment
 from sub_comment_context import (
@@ -55,6 +55,7 @@ class Scene1Monitor:
         self._polling_l1 = False
         self._polling_l2 = False
         self._polling_priority = False
+        self._polling_hot = False
 
     async def poll_priority_only(self, up: UpConfig):
         """仅轮询 priority 项（高频，无随机延迟）。
@@ -269,27 +270,76 @@ class Scene1Monitor:
         # 过滤掉 is_priority 项（由 poll_priority_only 高频覆盖）
         items = [it for it in level1_items if not it.get("is_priority")]
 
-        logger.debug(f"[{up.name}] 场景一轮询: Level1={len(level1_items)}, 排除priority后={len(items)}")
+        # 热点项由 poll_hot 高频处理；普通项本轮只扫首页增量
+        hot_ids = await self._hot_ids(items)
+        normal = [it for it in items if it["item_id"] not in hot_ids]
 
-        for item in items:
-            # 请求间随机延迟
-            await asyncio.sleep(random.uniform(
-                self.config.intervals.random_delay_min,
-                self.config.intervals.random_delay_max,
-            ))
+        logger.debug(
+            f"[{up.name}] 场景一轮询: Level1={len(level1_items)}, "
+            f"排除priority后={len(items)}, 热点={len(hot_ids)}, 普通={len(normal)}"
+        )
 
-            try:
-                await self._poll_item(item, up)
-            except Exception as e:
-                logger.error(f"轮询评论失败 item={item['item_id']}: {e}")
+        await self._poll_items(normal, up, self.config.intervals.l1_max_pages)
 
-    async def _poll_item(self, item: dict, up: UpConfig):
+    async def _hot_ids(self, items: list) -> set:
+        """
+        热点判定：发布时间在 hot_window_hours 内，或最近窗口内发现过互动。
+        热点帖走 poll_hot 高频扫描，普通帖只扫首页增量。
+        """
+        if not items:
+            return set()
+        hours = self.config.intervals.hot_window_hours
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        hot = {it["item_id"] for it in items
+               if (it.get("first_seen_at") or "") >= cutoff}
+        recent = await self.db.get_recent_interaction_item_ids(
+            [it["item_id"] for it in items], cutoff)
+        return hot | recent
+
+    async def _poll_items(self, items: list, up: UpConfig, max_pages: int):
+        """
+        有限并发扫描一批帖子（帖子之间并发，同一帖子内部顺序翻页）。
+        并发数由 intervals.poll_concurrency 控制，避免全量并发触发风控。
+        """
+        if not items:
+            return
+        sem = asyncio.Semaphore(self.config.intervals.poll_concurrency)
+
+        async def scan(item):
+            async with sem:
+                try:
+                    await self._poll_item(item, up, max_pages=max_pages)
+                except Exception as e:
+                    logger.error(f"轮询评论失败 item={item['item_id']}: {e}")
+
+        await asyncio.gather(*[scan(it) for it in items])
+
+    async def poll_hot(self, up: UpConfig):
+        """热点轮询：只扫热点帖（新帖/近期有互动），用于评论互动快速发现"""
+        if self._polling_hot:
+            logger.debug(f"[{up.name}] 场景一热点轮询跳过（上一轮未完成）")
+            return
+        self._polling_hot = True
+        try:
+            level1_items = await self.db.get_items_by_level(1, source="scene1")
+            items = [it for it in level1_items if not it.get("is_priority")]
+            hot_ids = await self._hot_ids(items)
+            hot_items = [it for it in items if it["item_id"] in hot_ids]
+            if hot_items:
+                await self._poll_items(
+                    hot_items, up, self.config.intervals.hot_max_pages)
+        finally:
+            self._polling_hot = False
+
+    async def _poll_item(self, item: dict, up: UpConfig, max_pages: int = None):
         """
         轮询单个监测项的评论区。
 
         Args:
             item: 数据库中的 monitored_items 行
             up: UP主 配置
+            max_pages: 主评论翻页上限（None=默认 MAX_COMMENT_PAGES）
         """
         item_id = item["item_id"]
         comment_oid = item.get("comment_oid", "")
@@ -314,8 +364,9 @@ class Scene1Monitor:
             return
 
         # 拉取评论（游标翻页，按时间排序）
+        page_limit = max_pages or MAX_COMMENT_PAGES
         pagination_str = ""  # 首次不传游标
-        for page in range(MAX_COMMENT_PAGES):
+        for page in range(page_limit):
             try:
                 resp = await self.client.get_comments(
                     oid=oid,
